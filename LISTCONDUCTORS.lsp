@@ -8,13 +8,11 @@
 ;;;
 ;;;   Values (the spec): CONDUCTORS, AWG, CONDUCTOR_MATERIAL, TEMP_RATING,
 ;;;   SETS, AMPACITY, GROUND_AWG, GROUND_MATERIAL, WIRING_METHOD, PHASE.
+;;;   TAG is read from block attribute TAG, or dynamic property TAG when empty.
 ;;;
-;;;   Quantities:
-;;;     QTY     number of blocks
-;;;     WIRES   sum of CONDUCTORS x SETS x LENGTH
-;;;     GROUNDS sum of SETS x LENGTH when GROUND_AWG is set, otherwise 0
-;;;   Missing CONDUCTORS or SETS counts as 1. Missing LENGTH counts as 1.
-;;;   A blank GROUND_AWG adds no grounds.
+;;;   Prints TAG, QTY, LENGTH, and the spec, ordered by TAG.
+;;;   QTY is the block count. LENGTH is the sum of LENGTH.
+;;;   Missing LENGTH counts as 1.
 ;;;
 ;;;   Uses the current selection. With nothing selected, every block in
 ;;;   the drawing is listed. Blocks with no AWG value are skipped.
@@ -108,6 +106,37 @@
   (if a (cdr a) "")
 )
 
+;;; Attribute text on the insert. ATTRIB entities follow the INSERT until SEQEND.
+(defun lc:attr (ename name / want e d hit)
+  (setq want (strcase name)
+        e (entnext ename)
+        hit ""
+  )
+  (while (and e (setq d (entget e)) (= "ATTRIB" (cdr (assoc 0 d))))
+    (if (and (= hit "") (= want (strcase (cdr (assoc 2 d)))))
+      (setq hit (lc:disp (cdr (assoc 1 d))))
+    )
+    (setq e (entnext e))
+  )
+  hit
+)
+
+;;; Block attribute TAG, else dynamic property TAG.
+(defun lc:tag (ename props / s)
+  (setq s (lc:attr ename "TAG"))
+  (if (= s "")
+    (setq s (lc:disp (lc:raw (lc:find props "TAG"))))
+  )
+  s
+)
+
+(defun lc:grpkey (spec tag)
+  (if (> (strlen tag) 0)
+    (strcat tag "|" spec)
+    spec
+  )
+)
+
 (defun lc:join (parts sep / s p)
   (setq s "")
   (foreach p parts
@@ -180,8 +209,8 @@
   )
 )
 
-;;; (spec rank length wires gnds), or nil when the block has no AWG.
-(defun lc:read (ename / obj props awg cond sets gnd lenV len vals)
+;;; (spec rank length wires gnds tag), or nil when the block has no AWG.
+(defun lc:read (ename / obj props awg cond sets gnd lenV len tag vals)
   (setq obj (vlax-ename->vla-object ename)
         props (lc:props obj)
         awg (lc:disp (lc:raw (lc:find props "AWG")))
@@ -194,6 +223,7 @@
             gnd (lc:disp (lc:raw (lc:find props "GROUND_AWG")))
             lenV (lc:real (lc:raw (lc:find props "LENGTH")))
             len (if lenV lenV 1.0)
+            tag (lc:tag ename props)
             vals (list
                    (cons "CONDUCTORS" (lc:disp cond))
                    (cons "AWG" awg)
@@ -213,27 +243,31 @@
         len
         (* (lc:whole cond 1) (lc:whole sets 1) len)
         (if (= gnd "") 0.0 (* (lc:whole sets 1) len))
+        tag
       )
     )
   )
 )
 
-;;; group: (spec rank qty length wires gnds)
-(defun lc:tally (groups rec / hit)
-  (if (setq hit (assoc (car rec) groups))
+;;; group: (key spec rank qty length wires gnds tag)
+(defun lc:tally (groups rec / hit k)
+  (setq k (lc:grpkey (car rec) (nth 5 rec)))
+  (if (setq hit (assoc k groups))
     (subst
       (list (car hit)
             (cadr hit)
-            (1+ (nth 2 hit))
-            (+ (nth 3 hit) (nth 2 rec))
-            (+ (nth 4 hit) (nth 3 rec))
-            (+ (nth 5 hit) (nth 4 rec))
+            (caddr hit)
+            (1+ (nth 3 hit))
+            (+ (nth 4 hit) (nth 2 rec))
+            (+ (nth 5 hit) (nth 3 rec))
+            (+ (nth 6 hit) (nth 4 rec))
+            (nth 7 hit)
           )
       hit
       groups
     )
     (cons
-      (list (car rec) (cadr rec) 1 (nth 2 rec) (nth 3 rec) (nth 4 rec))
+      (list k (car rec) (cadr rec) 1 (nth 2 rec) (nth 3 rec) (nth 4 rec) (nth 5 rec))
       groups
     )
   )
@@ -255,21 +289,68 @@
   m
 )
 
-(defun lc:line (g wq wl ww wg)
+(defun lc:colw-str (groups i head / m s)
+  (setq m (strlen head))
+  (foreach g groups
+    (setq s (nth i g))
+    (if (null s) (setq s ""))
+    (if (> (strlen s) m) (setq m (strlen s)))
+  )
+  m
+)
+
+(defun lc:padr (s w)
+  (while (< (strlen s) w)
+    (setq s (strcat s " "))
+  )
+  s
+)
+
+(defun lc:line (g wq wl wt)
   (strcat
-    (lc:padl (lc:numstr (nth 2 g)) wq) "  "
-    (lc:padl (lc:numstr (nth 3 g)) wl) "  "
-    (lc:padl (lc:numstr (nth 4 g)) ww) "  "
-    (lc:padl (lc:numstr (nth 5 g)) wg) "  "
-    (car g)
+    (lc:padr (nth 7 g) wt) "  "
+    (lc:padl (lc:numstr (nth 3 g)) wq) "  "
+    (lc:padl (lc:numstr (nth 4 g)) wl) "  "
+    (cadr g)
+  )
+)
+
+(defun lc:digits-p (s)
+  (and (= (type s) 'STR)
+       (> (strlen s) 0)
+       (vl-every '(lambda (c) (and (>= c 48) (<= c 57))) (vl-string->list s))
+  )
+)
+
+;;; Blank, then 2 before 10, then other text.
+(defun lc:tag-key (s)
+  (cond
+    ((or (null s) (= s "")) (list 0 0 ""))
+    ((lc:digits-p s) (list 1 (atoi s) ""))
+    (t (list 2 0 (strcase s)))
+  )
+)
+
+(defun lc:tag< (a b / ka kb)
+  (setq ka (lc:tag-key a)
+        kb (lc:tag-key b)
+  )
+  (cond
+    ((< (car ka) (car kb)) t)
+    ((> (car ka) (car kb)) nil)
+    ((< (cadr ka) (cadr kb)) t)
+    ((> (cadr ka) (cadr kb)) nil)
+    (t (< (caddr ka) (caddr kb)))
   )
 )
 
 (defun lc:lessp (a b)
   (cond
-    ((< (cadr a) (cadr b)) t)
-    ((> (cadr a) (cadr b)) nil)
-    (t (< (strcase (car a)) (strcase (car b))))
+    ((lc:tag< (nth 7 a) (nth 7 b)) t)
+    ((lc:tag< (nth 7 b) (nth 7 a)) nil)
+    ((< (caddr a) (caddr b)) t)
+    ((> (caddr a) (caddr b)) nil)
+    (t (< (strcase (cadr a)) (strcase (cadr b))))
   )
 )
 
@@ -319,7 +400,7 @@
   )
 )
 
-(defun c:LISTCONDUCTORS (/ *error* res groups wq wl ww wg tq tl tw tg g)
+(defun c:LISTCONDUCTORS (/ *error* res groups wq wl wt tq tl g)
   (defun *error* (msg)
     (if (and msg (not (wcmatch (strcase msg) "*BREAK*,*CANCEL*,*EXIT*,*QUIT*")))
       (princ (strcat "\nLISTCONDUCTORS error: " msg))
@@ -333,37 +414,28 @@
   (if (null groups)
     (lc:say-empty res)
     (progn
-      (setq wq (lc:colw groups 2 "QTY")
-            wl (lc:colw groups 3 "LENGTH")
-            ww (lc:colw groups 4 "WIRES")
-            wg (lc:colw groups 5 "GROUNDS")
+      (setq wq (lc:colw groups 3 "QTY")
+            wl (lc:colw groups 4 "LENGTH")
+            wt (lc:colw-str groups 7 "TAG")
             tq 0
             tl 0.0
-            tw 0.0
-            tg 0.0
       )
-      (princ "\nQTY is blocks. WIRES = CONDUCTORS x SETS x LENGTH. GROUNDS = SETS x LENGTH.")
-      (princ "\nMissing CONDUCTORS, SETS, or LENGTH counts as 1.")
+      (princ "\nQTY is blocks. Missing LENGTH counts as 1.")
       (princ (strcat "\n"
+                     (lc:padr "TAG" wt) "  "
                      (lc:padl "QTY" wq) "  "
                      (lc:padl "LENGTH" wl) "  "
-                     (lc:padl "WIRES" ww) "  "
-                     (lc:padl "GROUNDS" wg) "  "
                      "CONDUCTOR"
              )
       )
       (foreach g groups
-        (princ (strcat "\n" (lc:line g wq wl ww wg)))
-        (setq tq (+ tq (nth 2 g))
-              tl (+ tl (nth 3 g))
-              tw (+ tw (nth 4 g))
-              tg (+ tg (nth 5 g))
+        (princ (strcat "\n" (lc:line g wq wl wt)))
+        (setq tq (+ tq (nth 3 g))
+              tl (+ tl (nth 4 g))
         )
       )
       (princ (strcat "\n" (itoa (length groups)) " unique, "
-                     (itoa tq) " block(s), length " (lc:numstr tl)
-                     ", wires " (lc:numstr tw)
-                     ", grounds " (lc:numstr tg) "."
+                     (itoa tq) " block(s), length " (lc:numstr tl) "."
              )
       )
       (lc:say-empty res)
