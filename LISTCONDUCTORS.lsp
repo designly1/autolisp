@@ -7,7 +7,9 @@
 ;;;   LENGTH are combined.
 ;;;
 ;;;   Values (the spec): CONDUCTORS, AWG, CONDUCTOR_MATERIAL, TEMP_RATING,
-;;;   SETS, AMPACITY, GROUND_AWG, GROUND_MATERIAL, WIRING_METHOD, PHASE.
+;;;   SETS, AMPACITY, GROUND_AWG, GROUND_MATERIAL, CONDUIT_SIZE,
+;;;   WIRING_METHOD, PHASE.
+;;;   CONDUIT_SIZE prints before WIRING_METHOD unless blank or N/A.
 ;;;   TAG is read from block attribute TAG, or dynamic property TAG when empty.
 ;;;
 ;;;   Prints TAG, QTY, LENGTH, and the spec, ordered by TAG.
@@ -173,7 +175,7 @@
   (if i i 1000)
 )
 
-(defun lc:spec (vals / cond awg mat temp sets amp gnd gmat method phase ampstr wires)
+(defun lc:spec (vals / cond awg mat temp sets amp gnd gmat csize method phase ampstr wires)
   (setq cond (lc:get vals "CONDUCTORS")
         awg (lc:get vals "AWG")
         mat (lc:get vals "CONDUCTOR_MATERIAL")
@@ -182,6 +184,7 @@
         amp (lc:get vals "AMPACITY")
         gnd (lc:get vals "GROUND_AWG")
         gmat (lc:get vals "GROUND_MATERIAL")
+        csize (lc:get vals "CONDUIT_SIZE")
         method (lc:get vals "WIRING_METHOD")
         phase (lc:get vals "PHASE")
         ampstr (cond
@@ -202,14 +205,17 @@
         (strcat "+ " gnd (if (> (strlen gmat) 0) (strcat " " gmat) "") " EGC")
         ""
       )
-      method
+      (if (member (strcase csize) '("" "N/A"))
+        method
+        (lc:join (list csize method) " ")
+      )
       phase
     )
     ", "
   )
 )
 
-;;; (spec rank length wires gnds tag), or nil when the block has no AWG.
+;;; (spec rank length wires gnds tag vals), or nil when the block has no AWG.
 (defun lc:read (ename / obj props awg cond sets gnd lenV len tag vals)
   (setq obj (vlax-ename->vla-object ename)
         props (lc:props obj)
@@ -233,6 +239,7 @@
                    (cons "AMPACITY" (lc:disp (lc:raw (lc:find props "AMPACITY"))))
                    (cons "GROUND_AWG" gnd)
                    (cons "GROUND_MATERIAL" (lc:disp (lc:raw (lc:find props "GROUND_MATERIAL"))))
+                   (cons "CONDUIT_SIZE" (lc:disp (lc:raw (lc:find props "CONDUIT_SIZE"))))
                    (cons "WIRING_METHOD" (lc:disp (lc:raw (lc:find props "WIRING_METHOD"))))
                    (cons "PHASE" (lc:disp (lc:raw (lc:find props "PHASE"))))
                  )
@@ -244,12 +251,13 @@
         (* (lc:whole cond 1) (lc:whole sets 1) len)
         (if (= gnd "") 0.0 (* (lc:whole sets 1) len))
         tag
+        vals
       )
     )
   )
 )
 
-;;; group: (key spec rank qty length wires gnds tag)
+;;; group: (key spec rank qty length wires gnds tag vals)
 (defun lc:tally (groups rec / hit k)
   (setq k (lc:grpkey (car rec) (nth 5 rec)))
   (if (setq hit (assoc k groups))
@@ -262,12 +270,13 @@
             (+ (nth 5 hit) (nth 3 rec))
             (+ (nth 6 hit) (nth 4 rec))
             (nth 7 hit)
+            (nth 8 hit)
           )
       hit
       groups
     )
     (cons
-      (list k (car rec) (cadr rec) 1 (nth 2 rec) (nth 3 rec) (nth 4 rec) (nth 5 rec))
+      (list k (car rec) (cadr rec) 1 (nth 2 rec) (nth 3 rec) (nth 4 rec) (nth 5 rec) (nth 6 rec))
       groups
     )
   )
@@ -354,13 +363,69 @@
   )
 )
 
+;;; Inserts in one block definition, then inserts nested inside those blocks.
+(defun lc:walk (bname seen found / e d sub)
+  (cond
+    ((or (null bname) (= bname "") (member (strcase bname) seen))
+     (list seen found)
+    )
+    (t
+     (setq seen (cons (strcase bname) seen)
+           e (tblobjname "BLOCK" bname)
+     )
+     (if e
+       (while (setq e (entnext e))
+         (setq d (entget e))
+         (if (= "INSERT" (cdr (assoc 0 d)))
+           (progn
+             (setq found (cons e found)
+                   sub (lc:walk (cdr (assoc 2 d)) seen found)
+                   seen (car sub)
+                   found (cadr sub)
+             )
+           )
+         )
+       )
+     )
+     (list seen found)
+    )
+  )
+)
+
+;;; Model space, every sheet, nested blocks, and xrefs. ssget on a layout
+;;; only sees that sheet.
+(defun lc:drawing-inserts (/ doc pair seen found)
+  (setq seen nil
+        found nil
+        doc (vla-get-activedocument (vlax-get-acad-object))
+        pair (lc:walk "*Model_Space" seen found)
+        seen (car pair)
+        found (cadr pair)
+  )
+  (vlax-for lay (vla-get-layouts doc)
+    (setq pair (lc:walk (vla-get-name (vla-get-block lay)) seen found)
+          seen (car pair)
+          found (cadr pair)
+    )
+  )
+  found
+)
+
+(defun lc:enames->ss (lst / ss e)
+  (setq ss (ssadd))
+  (foreach e lst
+    (if e (ssadd e ss))
+  )
+  (if (and ss (> (sslength ss) 0)) ss nil)
+)
+
 ;;; (ss groups skip picked). groups are sorted. ss is nil when no inserts
 ;;; were gathered. picked is T when a selection was active.
 (defun lc:collect (/ picked ss i rec groups skip)
-  (setq picked (ssget "_I")
+  (setq picked (and (setq picked (ssget "_I")) (> (sslength picked) 0))
         ss (if picked
              (ssget "_I" '((0 . "INSERT")))
-             (ssget "_X" '((0 . "INSERT")))
+             (lc:enames->ss (lc:drawing-inserts))
            )
         groups nil
         skip 0

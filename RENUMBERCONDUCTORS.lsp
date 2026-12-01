@@ -59,13 +59,15 @@
            (rc:subr-p 'lc:padr)
            (rc:subr-p 'lc:padl)
            (rc:subr-p 'lc:say-empty)
+           (rc:subr-p 'lc:drawing-inserts)
+           (rc:subr-p 'lc:enames->ss)
       )
     t
     (progn
       (setq tried nil)
       (foreach dir (rc:dirs)
         (if (and (= (type dir) 'STR) (> (strlen dir) 0)
-                 (not (rc:subr-p 'lc:read))
+                 (not (rc:subr-p 'lc:drawing-inserts))
             )
           (progn
             (setq dir (vl-string-right-trim "\\/" dir))
@@ -73,7 +75,7 @@
                             (strcat dir "\\LISTCONDUCTORS.lsp")
                             (strcat dir "/LISTCONDUCTORS.lsp")
                           )
-              (if (not (rc:subr-p 'lc:read))
+              (if (not (rc:subr-p 'lc:drawing-inserts))
                 (progn
                   (setq tried (cons path tried))
                   (vl-catch-all-apply 'load (list path nil))
@@ -90,6 +92,8 @@
                (rc:subr-p 'lc:padr)
                (rc:subr-p 'lc:padl)
                (rc:subr-p 'lc:say-empty)
+               (rc:subr-p 'lc:drawing-inserts)
+               (rc:subr-p 'lc:enames->ss)
           )
         t
         (progn
@@ -171,10 +175,13 @@
 
 ;;; (ss groups skip picked). groups are unsorted.
 (defun rc:collect (/ picked ss i en rec groups skip)
-  (setq picked (ssget "_I")
+  (setq picked (and (setq picked (ssget "_I")) (> (sslength picked) 0))
         ss (if picked
              (ssget "_I" '((0 . "INSERT")))
-             (ssget "_X" '((0 . "INSERT")))
+             (if (rc:subr-p 'lc:drawing-inserts)
+               (lc:enames->ss (lc:drawing-inserts))
+               (ssget "_X" '((0 . "INSERT")))
+             )
            )
         groups nil
         skip 0

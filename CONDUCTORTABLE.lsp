@@ -2,42 +2,50 @@
 ;;; CONDUCTORTABLE.lsp
 ;;;
 ;;; Command: CONDUCTORTABLE
-;;;   Places a conductor schedule table. Same blocks and quantities as
-;;;   LISTCONDUCTORS: the current selection, or the whole drawing when
-;;;   nothing is selected. One data row per unique spec, plus a total.
+;;;   Places a conductor schedule table. Same blocks as LISTCONDUCTORS:
+;;;   the current selection, or the whole drawing when nothing is
+;;;   selected. One data row per unique spec.
 ;;;
-;;;   Columns are TAG, QTY, CONDUCTOR. CONDUCTOR is the spec, for example
-;;;   "1 set of 4 x #6 CU 75°C, 385A, + #10 CU EGC, PVC-SCH40, 3Φ".
-;;;   QTY is the block count. The CONDUCTOR column is as wide as its text.
+;;;   Columns are TAG, then one column per conductor value (see
+;;;   *ct-cols*), shown as read from the block.
+;;;   Each column is as wide as its text.
 ;;;
 ;;;   Uses the current table style. Pick the upper-left corner.
-;;;   Loads LISTCONDUCTORS.lsp from this folder when it is not loaded.
+;;;   Text heights and margins are treated as paper sizes. In model space
+;;;   they are scaled to the current annotation scale (CANNOSCALE). The table
+;;;   does not rescale if the annotation scale is changed afterward.
+;;;   Reloads LISTCONDUCTORS.lsp each time it runs.
 ;;; ------------------------------------------------------------------------
 
 (vl-load-com)
 
-(if *load-truename*
-  (setq *ct-helpers* (strcat (vl-filename-directory *load-truename*) "/LISTCONDUCTORS.lsp"))
+;;; (value name . column header), left to right after TAG.
+(setq *ct-cols*
+  '(("SETS" . "SETS")
+    ("CONDUCTORS" . "CONDUCTORS")
+    ("AWG" . "AWG")
+    ("CONDUCTOR_MATERIAL" . "MATERIAL")
+    ("TEMP_RATING" . "TEMP RATING")
+    ("AMPACITY" . "AMPACITY")
+    ("GROUND_AWG" . "GROUND AWG")
+    ("GROUND_MATERIAL" . "GROUND MATERIAL")
+    ("CONDUIT_SIZE" . "CONDUIT SIZE")
+    ("WIRING_METHOD" . "WIRING METHOD")
+    ("PHASE" . "PHASE")
+   )
 )
 
+;;; Loads LISTCONDUCTORS.lsp on every call, so an older copy left in the
+;;; session is replaced. The full path comes first: findfile with a bare name
+;;; only searches the AutoCAD support path.
 (defun ct:ready (/ f)
-  (if (and (boundp 'lc:collect) (= 'SUBR (type lc:collect))
-           (boundp 'lc:numstr) (= 'SUBR (type lc:numstr))
-      )
-    t
-    (progn
-      (setq f (cond
-                ((and (boundp '*ct-helpers*) *ct-helpers* (findfile *ct-helpers*)) *ct-helpers*)
-                ((findfile "LISTCONDUCTORS.lsp"))
-              )
-      )
-      (if f
-        (progn
-          (load f)
-          (and (boundp 'lc:collect) (= 'SUBR (type lc:collect)))
-        )
-      )
-    )
+  (setq f (cond
+            ((findfile "C:\\Users\\jay.simons\\code\\autolisp\\LISTCONDUCTORS.lsp"))
+            ((findfile "LISTCONDUCTORS.lsp"))
+          )
+  )
+  (if f
+    (not (vl-catch-all-error-p (vl-catch-all-apply 'load (list f))))
   )
 )
 
@@ -60,7 +68,7 @@
 )
 
 (defun ct:text-h (tbl r c fallback / h)
-  (setq h (vl-catch-all-apply 'vla-gettextheight (list tbl r c)))
+  (setq h (vl-catch-all-apply 'vla-getcelltextheight (list tbl r c)))
   (if (and (not (vl-catch-all-error-p h)) (numberp h) (> h 0.0))
     h
     fallback
@@ -68,7 +76,7 @@
 )
 
 (defun ct:font (tbl r c / s)
-  (setq s (vl-catch-all-apply 'vla-gettextstyle (list tbl r c)))
+  (setq s (vl-catch-all-apply 'vla-getcelltextstyle (list tbl r c)))
   (if (and (not (vl-catch-all-error-p s))
            (= (type s) 'STR)
            (/= s "")
@@ -124,10 +132,8 @@
          (vl-catch-all-apply 'vla-delete (list ent))
        )
      )
-     (if (and w (>= w (* 0.35 (strlen s) h)))
-       w
-       (* (float (strlen s)) h)
-     )
+     ;; The measured box can still be too small, which wraps the text.
+     (max (if w w 0.0) (* (float (strlen s)) h))
     )
   )
 )
@@ -144,7 +150,7 @@
 (defun ct:rows (tbl groups th / vm hh n i need)
   (setq vm (ct:num tbl "VertCellMargin" (* th 0.25))
         hh (ct:text-h tbl 2 0 th)
-        n (+ (length groups) 3)
+        n (+ (length groups) 2)
         i 0
   )
   (while (< i n)
@@ -154,74 +160,110 @@
   )
 )
 
-;;; Size columns to one line of text. Header and data can use different heights.
-(defun ct:size (tbl groups th tq / hm hh style specs tags nums wtag wqty wspec)
+;;; Size each column to one line of text. Header and data can use different heights.
+(defun ct:size (tbl rows th / hm hh c widths head body)
   (setq hm (ct:num tbl "HorzCellMargin" (* th 0.5))
         hh (ct:text-h tbl 2 2 th)
-        style (ct:font tbl 2 2)
-        specs nil
-        tags '("TOTAL")
-        nums (list (lc:numstr tq))
+        c 0
+        widths nil
   )
-  (foreach g groups
-    (if (= (type (cadr g)) 'STR) (setq specs (cons (cadr g) specs)))
-    (setq tags (cons (if (= (type (nth 7 g)) 'STR) (nth 7 g) "") tags)
-          nums (cons (lc:numstr (nth 3 g)) nums)
+  (repeat (length (car rows))
+    (setq head (nth c (car rows))
+          body (mapcar '(lambda (row) (nth c row)) (cdr rows))
+          widths (cons (max (ct:width hh hm (ct:font tbl 2 c) body)
+                            (ct:width (ct:text-h tbl 1 c hh) hm (ct:font tbl 1 c) (list head))
+                       )
+                       widths
+                 )
+          c (1+ c)
     )
   )
-  (setq wtag (max (ct:width hh hm style tags)
-                  (ct:width (ct:text-h tbl 1 0 hh) hm (ct:font tbl 1 0) '("TAG" "TOTAL"))
-            )
-        wqty (max (ct:width hh hm style nums)
-                  (ct:width (ct:text-h tbl 1 1 hh) hm (ct:font tbl 1 1) '("QTY"))
-            )
-        wspec (max (ct:width hh hm style specs)
-                   (ct:width (ct:text-h tbl 1 2 hh) hm (ct:font tbl 1 2) '("CONDUCTOR"))
-             )
-  )
-  (vla-setcolumnwidth tbl 0 wtag)
-  (vla-setcolumnwidth tbl 1 wqty)
-  (vla-setcolumnwidth tbl 2 wspec)
-  (list wtag wqty wspec)
+  (reverse widths)
 )
 
-(defun ct:make (pt groups / doc space n th tbl r g tq widths)
+(defun ct:widths (tbl widths / c w)
+  (setq c 0)
+  (foreach w widths
+    (vla-setcolumnwidth tbl c w)
+    (setq c (1+ c))
+  )
+)
+
+;;; Drawing units per paper unit: 48 at 1/4" = 1'-0". Always 1 in paper space.
+(defun ct:scale (/ v)
+  (setq v (getvar "CANNOSCALEVALUE"))
+  (if (and (/= 1 (getvar "CVPORT")) (numberp v) (> v 0.0))
+    (/ 1.0 v)
+    1.0
+  )
+)
+
+;;; Multiply every cell's text height and the cell margins by sf.
+(defun ct:apply-scale (tbl nrows ncols th sf / r c h m)
+  (setq r 0)
+  (while (< r nrows)
+    (setq c 0)
+    ;; The title row is one merged cell. Scaling it again would compound.
+    (while (< c (if (= r 0) 1 ncols))
+      (setq h (ct:text-h tbl r c th))
+      (vl-catch-all-apply 'vla-setcelltextheight (list tbl r c (* h sf)))
+      (setq c (1+ c))
+    )
+    (setq r (1+ r))
+  )
+  (foreach prop '("HorzCellMargin" "VertCellMargin")
+    (setq m (ct:num tbl prop (* th 0.25)))
+    (vl-catch-all-apply 'vlax-put-property (list tbl prop (* m sf)))
+  )
+)
+
+;;; Cell text for one group, in column order.
+(defun ct:record (g)
+  (append
+    (list (if (= (type (nth 7 g)) 'STR) (nth 7 g) ""))
+    (mapcar '(lambda (col) (lc:get (nth 8 g) (car col))) *ct-cols*)
+  )
+)
+
+(defun ct:make (pt groups / doc space th sf tbl rows row r c text widths)
   (setq doc (vla-get-activedocument (vlax-get-acad-object))
         space (if (= 1 (getvar "CVPORT"))
                 (vla-get-paperspace doc)
                 (vla-get-modelspace doc)
               )
-        n (length groups)
         th (getvar "TEXTSIZE")
-        tq 0
+        sf (ct:scale)
   )
   (if (or (null th) (<= th 0.0)) (setq th 0.125))
-  (setq tbl (vla-addtable space (ct:wcs pt) (+ n 3) 3 (* th 2.5) (* th 10.0)))
+  ;; header, data
+  (setq rows (cons (cons "TAG" (mapcar 'cdr *ct-cols*))
+                   (mapcar 'ct:record groups)
+             )
+  )
+  (setq tbl (vla-addtable space (ct:wcs pt) (1+ (length rows)) (length (car rows)) (* th sf 2.5) (* th sf 10.0)))
   (vl-catch-all-apply 'vla-put-regeneratetablesuppressed (list tbl :vlax-true))
   (vl-catch-all-apply 'vla-put-titlesuppressed (list tbl :vlax-false))
   (vl-catch-all-apply 'vla-put-headersuppressed (list tbl :vlax-false))
   (ct:cell tbl 0 0 "CONDUCTOR SCHEDULE" 5)
-  (ct:cell tbl 1 0 "TAG" 5)
-  (ct:cell tbl 1 1 "QTY" 5)
-  (ct:cell tbl 1 2 "CONDUCTOR" 5)
-  (setq r 2)
-  (foreach g groups
-    (ct:cell tbl r 0 (nth 7 g) 4)
-    (ct:cell tbl r 1 (lc:numstr (nth 3 g)) 5)
-    (ct:cell tbl r 2 (cadr g) 4)
-    (setq tq (+ tq (nth 3 g))
-          r (1+ r)
+  (setq r 1)
+  (foreach row rows
+    (setq c 0)
+    (foreach text row
+      ;; TAG is left aligned below the header. Everything else is centered.
+      (ct:cell tbl r c text (if (and (= c 0) (> r 1)) 4 5))
+      (setq c (1+ c))
     )
+    (setq r (1+ r))
   )
-  (ct:cell tbl r 0 "TOTAL" 4)
-  (ct:cell tbl r 1 (lc:numstr tq) 5)
-  (ct:cell tbl r 2 "" 4)
+  (if (not (equal sf 1.0 1e-8))
+    (ct:apply-scale tbl (1+ (length rows)) (length (car rows)) th sf)
+  )
+  (setq th (* th sf))
   (vl-catch-all-apply 'vla-put-regeneratetablesuppressed (list tbl :vlax-false))
-  (setq widths (ct:size tbl groups th tq))
+  (setq widths (ct:size tbl rows th))
+  (ct:widths tbl widths)
   (vl-catch-all-apply 'vla-recomputetableblock (list tbl :vlax-true))
-  (vla-setcolumnwidth tbl 0 (car widths))
-  (vla-setcolumnwidth tbl 1 (cadr widths))
-  (vla-setcolumnwidth tbl 2 (caddr widths))
+  (ct:widths tbl widths)
   (ct:rows tbl groups th)
   tbl
 )
@@ -237,7 +279,7 @@
 
   (cond
     ((not (ct:ready))
-     (princ "\nCONDUCTORTABLE: LISTCONDUCTORS.lsp was not found.")
+     (princ "\nCONDUCTORTABLE: could not load LISTCONDUCTORS.lsp.")
     )
     (t
      (setq res (lc:collect)
@@ -266,16 +308,7 @@
   (princ)
 )
 
-(if (not (and (boundp 'lc:collect) (= 'SUBR (type lc:collect))))
-  (cond
-    ((and (boundp '*ct-helpers*) *ct-helpers* (findfile *ct-helpers*))
-     (load *ct-helpers*)
-    )
-    ((findfile "LISTCONDUCTORS.lsp")
-     (load (findfile "LISTCONDUCTORS.lsp"))
-    )
-  )
-)
+(ct:ready)
 
 (princ "\nCONDUCTORTABLE loaded. Select conductor blocks, or run it with nothing selected to schedule the whole drawing.")
 (princ)
